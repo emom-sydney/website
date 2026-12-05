@@ -137,6 +137,7 @@ Notes:
 - `emom_site_reader` is intentionally broad read-only access because the static build and admin tooling may need to inspect multiple parts of the schema.
 - `emom_forms_writer` is the intended DB role for `backend`, including performer registration, moderation, reminders, lineup selection, newsletter, and contact workflows.
 - The event calendar migration grants `locations` access to both `emom_forms_writer` and `emom_test_forms_writer` when those roles exist. If the migration was already applied before those grants were present, apply `db/migrations/2026-08-24-event-calendar-details-grants.sql`.
+- Apply `db/migrations/2026-11-20-profiles-add-suburb.sql` before deploying the suburb-enabled registration form and backend. It adds optional `suburb` and default-private `is_location_public` columns to `profiles` and `profile_submission_drafts`.
 
 - Database grants do not carry across databases or similarly named roles. If the
   test backend uses `emom_test_forms_writer` against `emomtest`, apply the same

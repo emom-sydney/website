@@ -93,6 +93,8 @@ Important model details:
   - `email`
   - `is_email_public`
   - `is_name_public`
+  - `suburb` (optional)
+  - `is_location_public` (defaults to false; artist pages show the suburb only when true)
 - `events.event_date` is the canonical date field
 - performer registration is for Open Mic events only, currently `events.type_id = 1`
 - `requested_dates` stores performer requests plus availability reminder tracking
@@ -101,6 +103,7 @@ Important model details:
 - `performances.sort_order` is the canonical order of performers in the live show and should be used by stage-manager and now-playing features
 - stage-manager roll-call records venue arrival in `performances.checked_in_at`; checking in a selected performer promotes them into `performances` and appends them to the live show order
 - checking in a performer through stage-manager also grants the `artist` role and makes their profile approved and publicly visible for the next Eleventy build, so the live QR code has a public artist page to target
+- saving the ordered performer list for a type 2 showcase writes `performances` directly, grants the `artist` role, and makes listed profiles approved and index-visible for the next Eleventy build without stage-manager check-in
 - `action_tokens` powers all one-time emailed workflow links
 - `app_settings` stores configurable workflow values in `jsonb`
 - gallery identity comes from `events.gallery_url`
@@ -115,7 +118,13 @@ The intended publication flow is:
 3. On the event night, stage-manager roll-call checking a selected performer in creates or updates their `performances` record and sets `is_profile_index_visible = true`. The next Eleventy build can then list the artist, subject to the normal visibility and performance-year rules.
 4. After the event, an administrator manually adds the event's gallery slug to `events.gallery_url`. This publishes the event gallery and lets recorded performance links point to it; adding the gallery slug is not the mechanism that initially publishes the artist profile.
 
-Keep these concerns separate: `event_performer_selections` represents the planned/pre-event lineup, `performances` represents who actually played and their live order, and `events.gallery_url` identifies an event gallery.
+Keep these concerns separate: `event_performer_selections` represents the planned Open Mic lineup; `performances` stores actual Open Mic performers and the directly curated type 2 showcase list, with `sort_order` as show order; `events.gallery_url` identifies an event gallery.
+
+The Open Mic admin lineup table uses row selection and batch Actions. Status
+changes save immediately through the lineup API with `notify: false`; reviewed
+emails are sent separately through per-request endpoints. The table also
+supports adding an approved artist with a draft to the event's requests.
+Type 2 showcase performer lists use the separate event-performers API.
 
 ## Where Relational Data Is Used
 
@@ -161,6 +170,7 @@ Compatibility notes:
   - rendering normalizes valid values to `https://www.youtube-nocookie.com/embed/<VIDEO_ID>`
   - if normalization fails, gallery pages render an `Open event video` fallback link
 - public artist pages are filtered to approved, currently visible, non-expired profiles
+- normalized artist profiles include optional `suburb` and `isLocationPublic`; the public location line requires both a suburb and public consent
 
 ## Shared Rendering Code
 
@@ -175,6 +185,7 @@ That module currently handles:
 - public bio rendering
 - social link rendering
 - contact line rendering
+- public artist location rendering when `isLocationPublic` is true and `suburb` is present
 
 Route generators should stay thin and keep only section-specific layout/content.
 
@@ -264,7 +275,7 @@ Current workflow notes:
 - staff login and public action links are single-use
 - availability, moderation, and lineup-selection notifications are sent by standalone backend jobs
 - SMTP delivery is relayed to `mail.f8.com.au` via backend environment variables, not local `sendmail`
-- `event_performer_selections` is the pre-event lineup source of truth; `performances` should only reflect who actually played
+- `event_performer_selections` is the pre-event Open Mic lineup source of truth; `performances` holds checked-in Open Mic performers and ordered type 2 showcase lists
 
 ## Migrations
 
@@ -296,6 +307,7 @@ Notable migrations in the repo:
 - `2026-04-26-volunteer-general-roles.sql`
 - `2026-05-01-sync-identity-sequences.sql`
 - `2026-07-29-backend-api-v1-and-admin.sql`
+- `2026-11-20-profiles-add-suburb.sql`
 
 Despite its filename, `2026-03-23-profile-bios.sql` currently moves bio fields onto `profile_roles` and drops the old `profiles.bio` / `profiles.is_bio_public` columns.
 
@@ -357,7 +369,7 @@ When updating documentation, verify against:
 - Prefer extending the normalized loader and shared render helpers over duplicating section logic
 - Preserve the `src/_data` versus `lib` boundary: `src/_data` should stay as Eleventy glue, while reusable data, media, and rendering behavior should live under `lib`
 - Do not assume public artist visibility is unconditional; loader output is now approval/visibility filtered
-- Do not assume `performances` contains planned future lineups; use `event_performer_selections` for pre-event workflow state
+- For Open Mic events, use `event_performer_selections` for planned lineups and `performances` for checked-in performers; type 2 showcase lists are written directly to `performances`
 - The performer workflow is in active development; check `REGO_STATUS.md` and `PERFORMER_WORKFLOW_FLOW.md` before changing it
 - Treat `/volunteer/` and `/crew/` as different things:
   - `/volunteer/` is the prospective-volunteer contact page
