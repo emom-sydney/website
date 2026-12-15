@@ -41,6 +41,23 @@ def api_data(data, status=200):
 
 def api_error(code, message, status=400):
     return jsonify({"error": {"code": code, "message": message}}), status
+def parse_admin_event_datetime(value, event_timezone):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("Start/end time could not be read; use the date/time picker or the YYYY-MM-DD HH:MM format.")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=event_timezone)
+    return parsed
+def validate_admin_event_times(starts_at, ends_at):
+    if not starts_at or not ends_at:
+        return
+    if ends_at <= starts_at:
+        raise ValueError("End time must be after the start time.")
+    if ends_at - starts_at > timedelta(days=1):
+        raise ValueError("End time must be within 24 hours of the start time.")
 
 
 def normalize_next_path(value, default="/admin/"):
@@ -1068,22 +1085,18 @@ def register_admin_api_routes(app):
         try:
             from datetime import date
             date.fromisoformat(event_date)
-            from datetime import datetime
             from zoneinfo import ZoneInfo
             event_timezone = ZoneInfo(timezone_name)
-            if starts_at:
-                starts_at = datetime.fromisoformat(starts_at)
-                if starts_at.tzinfo is None:
-                    starts_at = starts_at.replace(tzinfo=event_timezone)
-            if ends_at:
-                ends_at = datetime.fromisoformat(ends_at)
-                if ends_at.tzinfo is None:
-                    ends_at = ends_at.replace(tzinfo=event_timezone)
+            starts_at = parse_admin_event_datetime(starts_at, event_timezone)
+            ends_at = parse_admin_event_datetime(ends_at, event_timezone)
+            validate_admin_event_times(starts_at, ends_at)
             type_id = int(payload.get("type_id"))
             performance_slots = int(performance_slots)
             if type_id not in (1, 2) or performance_slots <= 0:
                 raise ValueError
-        except (TypeError, ValueError):
+        except ValueError as value_error:
+            return api_error("invalid_event", str(value_error) or "Date, event type, and a positive number of performance slots are required.")
+        except (TypeError, KeyError):
             return api_error("invalid_event", "Date, event type, and a positive number of performance slots are required.")
         if not event_name:
             return api_error("invalid_event", "Event name is required.")
@@ -1136,22 +1149,18 @@ def register_admin_api_routes(app):
         try:
             from datetime import date
             date.fromisoformat(event_date)
-            from datetime import datetime
             from zoneinfo import ZoneInfo
             event_timezone = ZoneInfo(timezone_name)
-            if starts_at:
-                starts_at = datetime.fromisoformat(starts_at)
-                if starts_at.tzinfo is None:
-                    starts_at = starts_at.replace(tzinfo=event_timezone)
-            if ends_at:
-                ends_at = datetime.fromisoformat(ends_at)
-                if ends_at.tzinfo is None:
-                    ends_at = ends_at.replace(tzinfo=event_timezone)
+            starts_at = parse_admin_event_datetime(starts_at, event_timezone)
+            ends_at = parse_admin_event_datetime(ends_at, event_timezone)
+            validate_admin_event_times(starts_at, ends_at)
             type_id = int(payload.get("type_id"))
             performance_slots = int(performance_slots)
             if type_id not in (1, 2) or performance_slots <= 0:
                 raise ValueError
-        except (TypeError, ValueError):
+        except ValueError as value_error:
+            return api_error("invalid_event", str(value_error) or "Date, event type, and a positive number of performance slots are required.")
+        except (TypeError, KeyError):
             return api_error("invalid_event", "Date, event type, and a positive number of performance slots are required.")
         if not event_name:
             return api_error("invalid_event", "Event name is required.")

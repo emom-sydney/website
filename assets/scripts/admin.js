@@ -477,6 +477,24 @@
     node.querySelector("[data-event-edit-form]").addEventListener("submit", async (submitEvent) => {
       submitEvent.preventDefault();
       const form = new FormData(submitEvent.currentTarget);
+      const startsAtRaw = String(form.get("starts_at") || "");
+      const endsAtRaw = String(form.get("ends_at") || "");
+      if (startsAtRaw && endsAtRaw) {
+        const startsAt = new Date(startsAtRaw);
+        const endsAt = new Date(endsAtRaw);
+        if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime())) {
+          window.showToast?.("Start and end times must be valid date/time values.", { kind: "error" });
+          return;
+        }
+        if (endsAt.getTime() <= startsAt.getTime()) {
+          window.showToast?.("End time must be after the start time.", { kind: "error" });
+          return;
+        }
+        if (endsAt.getTime() - startsAt.getTime() > 24 * 60 * 60 * 1000) {
+          window.showToast?.("End time must be within 24 hours of the start time.", { kind: "error" });
+          return;
+        }
+      }
       try {
         await api(eventId ? `/api/v1/admin/events/${eventId}` : "/api/v1/admin/events", {
           method: eventId ? "PUT" : "POST",
