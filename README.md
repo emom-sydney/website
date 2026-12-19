@@ -104,10 +104,22 @@ Required environment variables for this flow:
 Public artist pages are filtered by approval and visibility:
 
 - `is_profile_approved = true`
+- `is_profile_index_visible = true` for the artist index
 - `profile_visible_from IS NULL OR <= CURRENT_DATE`
 - `profile_expires_on >= CURRENT_DATE`
 
-Planned future lineups are stored in `event_performer_selections`, actual played lineups are in `performances`.
+The performer form accepts an optional suburb. It appears as “Based in <suburb>”
+on the artist page only when the performer selects “Show my suburb on my profile
+page”; the location-public flag defaults to false. Both values are saved on
+the draft and copied to the approved profile.
+
+Open Mic selections live in `event_performer_selections`. Stage-manager
+check-in adds a performance and makes the artist eligible for the index on the
+next build. For curated showcase events (type 2), saving the event's performer
+list writes `performances` directly and approves and exposes those artists on
+the next build, without waiting for check-in. The artist index also requires a
+performance in the current or a previous year. `performances.sort_order` is
+the live show order.
 
 ## Galleries
 

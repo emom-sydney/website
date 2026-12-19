@@ -18,8 +18,12 @@ email-action pages deliberately live outside the API namespace.
 - `POST /api/v1/profiles/submissions/access-links`
 - `GET /api/v1/profiles/submissions/context`
   - requires `Authorization: Bearer <profile-submission-access-token>`
+  - prefill includes `suburb` and `is_location_public` from the relevant draft
+    or existing profile
 - `POST /api/v1/profiles/submissions`
   - requires the same Bearer token
+  - accepts optional `suburb` and `is_location_public`; location visibility
+    defaults to false and controls the public artist-page location line
 - `DELETE /api/v1/profiles/submissions`
   - requires the same Bearer token
   - permanently deletes the performer profile and pending workflow data, unsubscribes the alumni contact, retains only name-only historical performance credits, and emails the performer and administrators about the manual 48-hour site rebuild
@@ -71,6 +75,8 @@ Dashboard and domains:
 - `DELETE /api/v1/admin/locations/<location_id>`
 - `GET|PUT /api/v1/admin/events/<event_id>/lineup`
 - `POST|DELETE /api/v1/admin/events/<event_id>/lineup/lock`
+- `POST /api/v1/admin/events/<event_id>/lineup/performers` (Open Mic: add an approved artist with a draft to the requests)
+- `PUT /api/v1/admin/events/<event_id>/performers` (type 2 showcase: save the ordered performer list)
 - `POST /api/v1/admin/events/<event_id>/performer-requests/<request_id>/availability-reminders`
 - `POST /api/v1/admin/events/<event_id>/performer-requests/<request_id>/lineup-status-notifications`
 - `DELETE /api/v1/admin/events/<event_id>/performer-requests/<request_id>`
@@ -79,15 +85,28 @@ Dashboard and domains:
 - `GET /api/v1/admin/profiles/submissions?status=pending`
 - `GET /api/v1/admin/profiles/submissions/<draft_id>`
 - `POST /api/v1/admin/profiles/submissions/<draft_id>/decisions`
+- `GET /api/v1/admin/profiles/options` (admin only)
+- `GET /api/v1/admin/profiles/search?q=<text>&artist_only=1` (admin only)
+- `GET /api/v1/admin/profiles/<profile_id>` (admin only)
+- `POST /api/v1/admin/profiles` (admin only)
+- `PUT /api/v1/admin/profiles/<profile_id>` (admin only)
 
 Lineup selection details:
 
 - `GET .../lineup` returns each current performer request with its request time,
   availability-email time, current lineup status, and queue position.
 - `PUT .../lineup` accepts `requested`, `availability_confirmed`, `selected`,
-  `standby`, and `reserve` statuses. `requested` removes any lineup-selection
-  row; any other status records the request as availability-confirmed. Selected
-  status remains subject to the event's performance-slot limit.
+  `standby`, `reserve`, `cancelled`, and `declined` statuses. `requested` and
+  `availability_confirmed` remove any lineup-selection row; assigned statuses
+  record the request as availability-confirmed. Selected status remains subject
+  to the event's performance-slot limit. The admin table sends the complete
+  status map with `notify: false` when a batch status action is chosen.
+- The admin table selects rows with checkboxes. Its Actions menu saves status
+  changes immediately, sends a reviewed email to rows with the same eligible
+  status, or removes requests. The table also shows request/play counts and the
+  most recent availability-reminder time.
+- Saving a type 2 showcase performer list creates ordered `performances`,
+  grants the artist role, and sets approval and index visibility on the profiles.
 - The admin UI allows selected, standby, and reserve assignments even when the
   performer has not used the emailed availability link. This records the
   administrator's direct confirmation in `requested_dates`.

@@ -31,43 +31,6 @@
     return payload.data;
   }
 
-  async function saveLineupWithProgress(eventId, statuses, onSent) {
-    const response = await fetch(`/api/v1/admin/events/${eventId}/lineup`, {
-      method: "PUT",
-      credentials: "same-origin",
-      headers: {
-        Accept: "application/x-ndjson",
-        "Content-Type": "application/json",
-        "X-CSRF-Token": readCookie("emom_staff_csrf"),
-      },
-      body: JSON.stringify({ statuses, progress: true }),
-    });
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
-      throw new Error(payload?.error?.message || `Request failed (${response.status}).`);
-    }
-    const reader = response.body?.getReader();
-    if (!reader) throw new Error("Unable to read notification progress.");
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let completeMessage = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-      const lines = buffer.split("\n");
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (!line) continue;
-        const progress = JSON.parse(line);
-        if (progress.type === "sent") onSent(progress.email);
-        if (progress.type === "error") throw new Error(`Unable to send confirmation to ${progress.email}.`);
-        if (progress.type === "complete") completeMessage = progress.message;
-      }
-      if (done) break;
-    }
-    return completeMessage || "Lineup saved.";
-  }
-
   function status(message, isError = false) {
     const node = document.querySelector("[data-admin-status]");
     if (!node) return;
@@ -94,7 +57,7 @@
     const hours = String(sentAt.getHours()).padStart(2, "0");
     const minutes = String(sentAt.getMinutes()).padStart(2, "0");
     const elapsedHours = Math.max(0, Math.floor((Date.now() - sentAt.getTime()) / 3600000));
-    return `${day}/${month} ${hours}:${minutes} (${elapsedHours} hours ago)`;
+    return `${day}/${month} ${hours}:${minutes} (${elapsedHours}h ago)`;
   }
 
   function lineupStatusLabel(status) {
@@ -514,6 +477,24 @@
     node.querySelector("[data-event-edit-form]").addEventListener("submit", async (submitEvent) => {
       submitEvent.preventDefault();
       const form = new FormData(submitEvent.currentTarget);
+      const startsAtRaw = String(form.get("starts_at") || "");
+      const endsAtRaw = String(form.get("ends_at") || "");
+      if (startsAtRaw && endsAtRaw) {
+        const startsAt = new Date(startsAtRaw);
+        const endsAt = new Date(endsAtRaw);
+        if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime())) {
+          window.showToast?.("Start and end times must be valid date/time values.", { kind: "error" });
+          return;
+        }
+        if (endsAt.getTime() <= startsAt.getTime()) {
+          window.showToast?.("End time must be after the start time.", { kind: "error" });
+          return;
+        }
+        if (endsAt.getTime() - startsAt.getTime() > 24 * 60 * 60 * 1000) {
+          window.showToast?.("End time must be within 24 hours of the start time.", { kind: "error" });
+          return;
+        }
+      }
       try {
         await api(eventId ? `/api/v1/admin/events/${eventId}` : "/api/v1/admin/events", {
           method: eventId ? "PUT" : "POST",
@@ -526,7 +507,7 @@
     });
   }
 
-  async function loadLineup(node) {
+  async function loadLineup(node, restoreSelectedIds = []) {
     const eventId = Number(node.dataset.eventId);
     const eventDetails = await api(`/api/v1/admin/events/${eventId}`);
     if (eventDetails.type_id === 2) {
@@ -594,40 +575,71 @@
     const frequentNewFaceNote = frequentNewFaceCount > 0
       ? ` ${frequentNewFaceCount} of those have requested to play more than twice already.`
       : "";
+    function renderLineupStatusCell(item) {
+      const status = item.availability_status === "availability_cancelled" ? "cancelled" : lineupEffectiveStatus(item);
+      const label = status === "cancelled" ? "Cancelled" : lineupStatusLabel(status);
+      let extra = "";
+      if (item.availability_email_sent_at_epoch) {
+        const when = formatAvailabilityEmailSent(item.availability_email_sent_at_epoch);
+        if (when) extra = `<br><small class="admin-last-sent">Reminder sent ${escapeHtml(when)}</small>`;
+      }
+      return `<td data-status-cell data-sort-value="${escapeHtml(status)}">${escapeHtml(label)}${extra}</td>`;
+    }
+
+    const lineupColumns = [
+      { id: "select", sortable: false, header: () => `<th data-sortable="false" class="admin-select-cell"><input type="checkbox" data-select-all aria-label="Select all performers"></th>`, cell: (item) => `<td class="admin-select-cell"><input type="checkbox" data-select-row="${item.requested_date_id}" aria-label="Select ${escapeHtml(item.display_name)}"></td>` },
+      { id: "performer", label: "Performer", sortable: true, cell: (item) => `<td>${escapeHtml(item.display_name)}<br><small><a class="admin-email-link" href="mailto:${escapeHtml(item.email)}">${escapeHtml(item.email)}</a></small></td>` },
+      { id: "info", label: "Info", sortable: false, cell: (item) => `<td>${renderInfoLinks(item)}</td>` },
+      { id: "social", label: "Social media", sortable: false, cell: (item) => `<td>${renderSocialLinks(item.social_links)}</td>` },
+      { id: "reqplayed", label: "Req / Played", sortable: true, sortLabels: "Req,Played", sortKeys: "requestCount,playedCount", cell: (item) => `<td data-request-count="${escapeHtml(item.request_count)}" data-played-count="${escapeHtml(item.played_count)}">${escapeHtml(item.request_count)} / ${escapeHtml(item.played_count)}</td>` },
+      { id: "status", label: "Status", sortable: true, cell: renderLineupStatusCell },
+    ];
+    const lineupHeaderHtml = lineupColumns.map((col) => {
+      if (col.header) return col.header();
+      const attrs = [];
+      if (col.sortable === false) attrs.push('data-sortable="false"');
+      if (col.sortLabels) attrs.push(`data-sort-labels="${escapeHtml(col.sortLabels)}"`);
+      if (col.sortKeys) attrs.push(`data-sort-keys="${escapeHtml(col.sortKeys)}"`);
+      return `<th${attrs.length ? " " + attrs.join(" ") : ""}>${escapeHtml(col.label)}</th>`;
+    }).join("");
+    const lineupBodyHtml = data.candidates.map((item) => `<tr>${lineupColumns.map((col) => col.cell(item)).join("")}</tr>`).join("");
+
     node.innerHTML = `
       <h2>${escapeHtml(data.event.event_name)} — ${escapeHtml(data.event.event_date)}</h2>
       <p><span data-interest-count>${data.candidates.length}</span> performers have expressed interest in this date, ${newFaceCount} of whom haven't played before.${frequentNewFaceNote}</p>
-      <form data-lineup-form>
-        <p><strong><span data-selected-slots>0</span>/${escapeHtml(data.event.performance_slots)} slots selected</strong></p>
-        <p><button type="button" class="admin-add-performer-button" data-add-lineup-performer>Add performer</button></p>
-        <div data-add-lineup-panel hidden>
-          <label>Performer name <input type="search" data-lineup-performer-search autocomplete="off" minlength="2"></label>
-          <div data-lineup-performer-suggestions></div>
+      <div class="admin-lineup-container">
+        <div class="admin-lineup-toolbar">
+          <div class="admin-lineup-toolbar-left">
+            <p><strong><span data-selected-slots>0</span>/${escapeHtml(data.event.performance_slots)} slots selected</strong></p>
+            <p><button type="button" class="admin-add-performer-button" data-add-lineup-performer>Add performer</button></p>
+            <div data-add-lineup-panel hidden>
+              <label>Performer name <input type="search" data-lineup-performer-search autocomplete="off" minlength="2"></label>
+              <div data-lineup-performer-suggestions></div>
+            </div>
+          </div>
+          <div class="admin-lineup-toolbar-right">
+            <div class="admin-actions-menu" data-actions-menu>
+              <button type="button" class="admin-actions-toggle" data-actions-toggle disabled>Actions <span aria-hidden="true">▾</span></button>
+              <ul class="admin-actions-list" data-actions-list hidden>
+                <li class="admin-actions-group-label">Set status</li>
+                <li><button type="button" data-action="set-status" data-status="selected" disabled>Selected</button></li>
+                <li><button type="button" data-action="set-status" data-status="standby" disabled>Standby</button></li>
+                <li><button type="button" data-action="set-status" data-status="reserve" disabled>Reserve</button></li>
+                <li><button type="button" data-action="set-status" data-status="cancelled" disabled>Cancelled</button></li>
+                <li><button type="button" data-action="set-status" data-status="declined" disabled>Declined</button></li>
+                <li class="admin-actions-separator" aria-hidden="true"></li>
+                <li><button type="button" data-action="send" disabled>Send email</button></li>
+                <li><button type="button" data-action="remove" disabled>Remove from lineup</button></li>
+              </ul>
+            </div>
+          </div>
         </div>
         <div class="admin-table-wrap"><table data-sortable-table>
-          <thead><tr><th>Performer</th><th data-sortable="false">Info</th><th data-sortable="false">Social media</th><th data-sort-labels="Req,Played" data-sort-keys="requestCount,playedCount">Req / Played</th><th>Status</th><th data-sortable="false">Action</th></tr></thead>
-          <tbody>${data.candidates.map((item) => `
-            <tr>
-              <td>${escapeHtml(item.display_name)}<br><small><a class="admin-email-link" href="mailto:${escapeHtml(item.email)}">${escapeHtml(item.email)}</a></small></td>
-              <td>${renderInfoLinks(item)}</td>
-              <td>${renderSocialLinks(item.social_links)}</td>
-              <td data-request-count="${escapeHtml(item.request_count)}" data-played-count="${escapeHtml(item.played_count)}">${escapeHtml(item.request_count)} / ${escapeHtml(item.played_count)}</td>
-              <td data-status-cell data-sort-value="${escapeHtml(item.availability_status === "availability_cancelled" ? "cancelled" : lineupEffectiveStatus(item))}">
-                ${item.availability_status === "availability_cancelled"
-                  ? "<small>Cancelled</small>"
-                  : `<select name="status_${item.requested_date_id}"${item.is_profile_approved ? "" : " disabled"}>
-                      ${["requested", "availability_confirmed", "selected", "standby", "reserve", "cancelled", "declined"].map((value) => {
-                        const current = lineupEffectiveStatus(item);
-                        return `<option value="${value}"${current === value ? " selected" : ""}>${lineupStatusLabel(value)}</option>`;
-                      }).join("")}
-                    </select>${item.is_profile_approved ? "" : "<small>Awaiting profile approval</small>"}`}
-              </td>
-              <td data-action-cell></td>
-            </tr>`).join("")}</tbody>
+          <thead><tr>${lineupHeaderHtml}</tr></thead>
+          <tbody>${lineupBodyHtml}</tbody>
         </table></div>
-        <button type="submit">Continue</button>
         <p role="status" data-lineup-status></p>
-      </form>`;
+      </div>`;
 
     setupSortableTable(node.querySelector("[data-sortable-table]"));
     setupInfoTooltips(node);
@@ -669,170 +681,211 @@
       }, 250);
     });
 
-    function updateAction(row, item) {
-      const actionCell = row.querySelector("[data-action-cell]");
-      if (item.availability_status === "availability_cancelled") {
-        actionCell.innerHTML = `<button type="button" data-action="remove">Remove</button>`;
-        return;
+    const performanceSlots = Number(data.event.performance_slots);
+
+    function effectiveStatus(item) {
+      return item.availability_status === "availability_cancelled" ? "cancelled" : lineupEffectiveStatus(item);
+    }
+    const EMAILABLE_STATUSES = new Set(["requested", "selected", "standby", "reserve"]);
+
+    function itemForId(id) {
+      return data.candidates.find((candidate) => candidate.requested_date_id === id) || null;
+    }
+    function rowStatus(row) {
+      const cell = row?.querySelector("[data-status-cell]");
+      return cell?.dataset.sortValue || "requested";
+    }
+    function selectedRows() {
+      return [...node.querySelectorAll("input[data-select-row]:checked")]
+        .map((checkbox) => checkbox.closest("tr"))
+        .filter(Boolean);
+    }
+    function selectedIdSet() {
+      return new Set(selectedRows().map((row) => Number(row.querySelector("input[data-select-row]").dataset.selectRow)));
+    }
+    function updateSelectAll() {
+      const checkboxes = node.querySelectorAll("input[data-select-row]");
+      const selectAll = node.querySelector("[data-select-all]");
+      if (!selectAll) return;
+      const checked = [...checkboxes].filter((cb) => cb.checked);
+      selectAll.checked = checkboxes.length > 0 && checked.length === checkboxes.length;
+      selectAll.indeterminate = checked.length > 0 && checked.length < checkboxes.length;
+    }
+    function updateSelectedSlotsCount() {
+      const count = data.candidates.filter((candidate) => effectiveStatus(candidate) === "selected").length;
+      const slotsNode = node.querySelector("[data-selected-slots]");
+      if (slotsNode) slotsNode.textContent = String(count);
+    }
+    function updateActionsMenu() {
+      const rows = selectedRows();
+      const count = rows.length;
+      const toggle = node.querySelector("[data-actions-toggle]");
+      if (toggle) toggle.disabled = count === 0;
+      const selectedIds = selectedIdSet();
+      node.querySelectorAll('[data-action="set-status"]').forEach((button) => {
+        const status = button.dataset.status;
+        let disabled = count === 0;
+        button.title = "";
+        if (!disabled && status === "selected") {
+          const prospective = data.candidates.filter((candidate) =>
+            selectedIds.has(candidate.requested_date_id) ? true : effectiveStatus(candidate) === "selected"
+          ).length;
+          if (prospective > performanceSlots) {
+            disabled = true;
+            button.title = `Would exceed ${performanceSlots} selected slots`;
+          }
+        }
+        button.disabled = disabled;
+      });
+      const removeButton = node.querySelector('[data-action="remove"]');
+      if (removeButton) removeButton.disabled = count === 0;
+      const sendButton = node.querySelector('[data-action="send"]');
+      if (sendButton) {
+        const statuses = new Set(rows.map(rowStatus));
+        const uniform = statuses.size === 1;
+        const status = uniform ? [...statuses][0] : null;
+        const emailable = status && EMAILABLE_STATUSES.has(status);
+        sendButton.disabled = count === 0 || !emailable;
+        sendButton.textContent = count > 0 && emailable
+          ? `Send "${lineupStatusLabel(status)}" message to ${count}`
+          : "Send email";
       }
-      const select = row.querySelector("select");
-      const status = select?.value || lineupEffectiveStatus(item);
-      if (status === "cancelled" || status === "declined") {
-        actionCell.innerHTML = '<button type="button" data-action="remove">Remove from lineup</button>';
-        return;
-      }
-      if (!item.is_profile_approved || status === "availability_confirmed") {
-        actionCell.innerHTML = status === "availability_confirmed" ? "<small>N/A</small>" : "";
-        return;
-      }
-      const awaiting = status === "requested" && item.availability_email_sent_at_epoch;
-      const label = status === "requested"
-        ? `${awaiting ? "Resend" : "Send"} confirmation email${awaiting ? ` <small>(${escapeHtml(formatAvailabilityEmailSent(item.availability_email_sent_at_epoch))})</small>` : ""}`
-        : `Send ${status} message`;
-      actionCell.innerHTML = `<button type="button" data-action="send">${label}</button>`;
     }
 
-    node.querySelectorAll("tbody tr").forEach((row, index) => {
-      const item = data.candidates[index];
-      updateAction(row, item);
-      row.querySelector("select")?.addEventListener("change", (event) => {
-        row.querySelector("[data-status-cell]").dataset.sortValue = event.currentTarget.value;
-        updateAction(row, item);
-      });
-      row.querySelector("[data-action-cell]")?.addEventListener("click", async (event) => {
-        const button = event.target.closest("button");
-        if (!button) return;
-        button.disabled = true;
+    async function removeSelected() {
+      const rows = selectedRows();
+      if (!rows.length) return;
+      if (!window.confirm(`Remove ${rows.length} performer${rows.length > 1 ? "s" : ""} from this lineup? This cannot be undone.`)) return;
+      for (const row of [...rows]) {
+        const id = Number(row.querySelector("input[data-select-row]").dataset.selectRow);
         try {
-          if (button.dataset.action === "remove") {
-            try {
-              const result = await api(
-                `/api/v1/admin/events/${eventId}/performer-requests/${item.requested_date_id}`,
-                { method: "DELETE" }
-              );
-              button.closest("tr")?.remove();
-              const countNode = node.querySelector("[data-interest-count]");
-              if (countNode) countNode.textContent = String(Math.max(0, Number(countNode.textContent) - 1));
-              window.showToast?.(result.message, { kind: "success" });
-            } catch (error) {
-              window.showToast?.(error.message, { kind: "error" });
-            } finally {
-              button.disabled = false;
-            }
-            return;
-          }
-          const status = row.querySelector("select")?.value;
-          const message = await editAndConfirmEmail(
-            lineupMessage(status, item, data.event),
-            `${lineupStatusLabel(status)} message for ${item.display_name}`,
-          );
-          if (message === null) return;
-          const isAvailability = status === "requested";
-          const path = isAvailability
-            ? `/api/v1/admin/events/${eventId}/performer-requests/${item.requested_date_id}/availability-reminders`
-            : `/api/v1/admin/events/${eventId}/performer-requests/${item.requested_date_id}/lineup-status-notifications`;
-          const body = isAvailability ? { message } : { status, message };
-          const result = await api(path, {
-            method: "POST",
-            body: JSON.stringify(body),
-          });
-          if (isAvailability && result.availability_email_sent_at_epoch) {
-            item.availability_email_sent_at_epoch = result.availability_email_sent_at_epoch;
-            updateAction(row, item);
-          }
-          window.showToast?.(result.message, { kind: "success" });
+          await api(`/api/v1/admin/events/${eventId}/performer-requests/${id}`, { method: "DELETE" });
+          row.remove();
         } catch (error) {
           window.showToast?.(error.message, { kind: "error" });
-        } finally {
-          button.disabled = false;
+          break;
         }
-      });
-    });
-
-    const statusSelects = Array.from(node.querySelectorAll("select[name^='status_']"));
-    const selectedSlotsNode = node.querySelector("[data-selected-slots]");
-    const performanceSlots = Number(data.event.performance_slots);
-    const updateSelectedSlots = (changedSelect) => {
-      const selectedCount = statusSelects.filter((select) => select.value === "selected").length;
-      if (selectedCount > performanceSlots && changedSelect) {
-        if (changedSelect) changedSelect.value = changedSelect.dataset.previousValue || "standby";
-        window.showToast?.(`You can select at most ${performanceSlots} performers.`, { kind: "error" });
-        return updateSelectedSlots();
       }
-      if (selectedSlotsNode) selectedSlotsNode.textContent = String(selectedCount);
-    };
-    statusSelects.forEach((select) => {
-      select.dataset.previousValue = select.value;
-      select.addEventListener("change", () => {
-        updateSelectedSlots(select);
-        select.dataset.previousValue = select.value;
-      });
-    });
-    updateSelectedSlots();
+      const countNode = node.querySelector("[data-interest-count]");
+      if (countNode) countNode.textContent = String(node.querySelectorAll("tbody tr").length);
+      updateSelectAll();
+      updateActionsMenu();
+    }
 
-    node.querySelector("[data-lineup-form]")?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const form = event.currentTarget;
+    async function setSelectedStatus(status) {
+      const rows = selectedRows();
+      if (!rows.length) return;
+      const selectedIds = selectedIdSet();
       const statuses = {};
-      new FormData(form).forEach((value, key) => {
-        if (key.startsWith("status_")) statuses[key.slice(7)] = value;
-      });
+      for (const candidate of data.candidates) {
+        statuses[candidate.requested_date_id] = selectedIds.has(candidate.requested_date_id)
+          ? status
+          : effectiveStatus(candidate);
+      }
       try {
-        const preview = await api(`/api/v1/admin/events/${eventId}/lineup/preview`, {
-          method: "POST",
-          body: JSON.stringify({ statuses }),
+        await api(`/api/v1/admin/events/${eventId}/lineup`, {
+          method: "PUT",
+          body: JSON.stringify({ statuses, notify: false }),
         });
-        const confirmation = document.createElement("div");
-        confirmation.innerHTML = `<h3>Continue and notify</h3>
-          <p>The following performers will be notified:</p>
-          ${preview.recipients.length ? `<ul>${preview.recipients.map((item) => `<li>${escapeHtml(item.display_name)} — ${escapeHtml(item.email)}</li>`).join("")}</ul>` : "<p>No new selection notifications will be sent.</p>"}
-          <p><strong>Not selected:</strong> ${preview.unselected_emails.length ? escapeHtml(preview.unselected_emails.join(", ")) : "None"}</p>
-          <button type="button" data-confirm-lineup>Save</button>
-          <button type="button" data-save-lineup-without-notifying>Save but don't notify</button>
-          <button type="button" data-cancel-lineup>Go back</button>
-          <button type="button" data-exit-lineup>Exit without saving</button>`;
-        form.replaceWith(confirmation);
-        confirmation.querySelector("[data-cancel-lineup]").addEventListener("click", () => confirmation.replaceWith(form));
-        confirmation.querySelector("[data-exit-lineup]").addEventListener("click", () => {
-          window.location.assign("/admin/events/");
-        });
-        confirmation.querySelector("[data-save-lineup-without-notifying]").addEventListener("click", async () => {
-          const saveButton = confirmation.querySelector("[data-save-lineup-without-notifying]");
-          saveButton.disabled = true;
-          saveButton.textContent = "Saving lineup…";
-          try {
-            const result = await api(`/api/v1/admin/events/${eventId}/lineup`, {
-              method: "PUT",
-              body: JSON.stringify({ statuses, notify: false }),
-            });
-            window.showToast?.(result.message, { kind: "success" });
-            window.location.assign("/admin/events/");
-          } catch (error) {
-            window.showToast?.(error.message, { kind: "error" });
-            saveButton.disabled = false;
-            saveButton.textContent = "Save but don't notify";
-          }
-        });
-        confirmation.querySelector("[data-confirm-lineup]").addEventListener("click", async () => {
-          const confirmButton = confirmation.querySelector("[data-confirm-lineup]");
-          confirmButton.disabled = true;
-          confirmButton.textContent = "Saving lineup…";
-          try {
-            const message = await saveLineupWithProgress(eventId, statuses, (email) => {
-              window.showToast?.(`Confirmation sent to ${email}.`, { kind: "success" });
-            });
-            window.showToast?.(message, { kind: "success" });
-            window.location.assign("/admin/events/");
-          } catch (error) {
-            window.showToast?.(error.message, { kind: "error" });
-            confirmButton.disabled = false;
-            confirmButton.textContent = "Continue";
-          }
-        });
+        window.showToast?.(`Status set to "${lineupStatusLabel(status)}" for ${rows.length} performer${rows.length > 1 ? "s" : ""}.`, { kind: "success" });
+        await loadLineup(node, [...selectedIds]);
       } catch (error) {
         window.showToast?.(error.message, { kind: "error" });
       }
+    }
+
+    async function sendSelected() {
+      const rows = selectedRows();
+      if (!rows.length) return;
+      const statuses = new Set(rows.map(rowStatus));
+      if (statuses.size !== 1) {
+        window.showToast?.("Select performers with the same status to send an email.", { kind: "error" });
+        return;
+      }
+      const status = [...statuses][0];
+      if (!EMAILABLE_STATUSES.has(status)) {
+        window.showToast?.(`Cannot send an email for the "${lineupStatusLabel(status)}" status.`, { kind: "error" });
+        return;
+      }
+      const items = rows
+        .map((row) => itemForId(Number(row.querySelector("input[data-select-row]").dataset.selectRow)))
+        .filter(Boolean);
+      if (!items.length) return;
+      const message = await editAndConfirmEmail(
+        lineupMessage(status, items[0], data.event),
+        `${lineupStatusLabel(status)} message for ${items.length} performer${items.length > 1 ? "s" : ""}`,
+      );
+      if (message === null) return;
+      const isAvailability = status === "requested";
+      let sent = 0;
+      for (const item of items) {
+        const path = isAvailability
+          ? `/api/v1/admin/events/${eventId}/performer-requests/${item.requested_date_id}/availability-reminders`
+          : `/api/v1/admin/events/${eventId}/performer-requests/${item.requested_date_id}/lineup-status-notifications`;
+        const body = isAvailability ? { message } : { status, message };
+        try {
+          const result = await api(path, { method: "POST", body: JSON.stringify(body) });
+          if (isAvailability && result?.availability_email_sent_at_epoch) {
+            item.availability_email_sent_at_epoch = result.availability_email_sent_at_epoch;
+          }
+          sent += 1;
+        } catch (error) {
+          window.showToast?.(error.message, { kind: "error" });
+          break;
+        }
+      }
+      if (sent) window.showToast?.(`Email sent to ${sent} performer${sent > 1 ? "s" : ""}.`, { kind: "success" });
+      updateActionsMenu();
+    }
+
+    node.querySelectorAll("input[data-select-row]").forEach((checkbox) => {
+      checkbox.addEventListener("change", () => {
+        updateSelectAll();
+        updateActionsMenu();
+      });
     });
+    node.querySelector("[data-select-all]")?.addEventListener("change", (event) => {
+      const checked = event.currentTarget.checked;
+      node.querySelectorAll("input[data-select-row]").forEach((checkbox) => {
+        checkbox.checked = checked;
+      });
+      updateActionsMenu();
+    });
+
+    const actionsMenu = node.querySelector("[data-actions-menu]");
+    const actionsToggle = node.querySelector("[data-actions-toggle]");
+    const actionsList = node.querySelector("[data-actions-list]");
+    if (actionsMenu && actionsToggle && actionsList) {
+      actionsToggle.addEventListener("click", () => {
+        actionsList.hidden = !actionsList.hidden;
+        if (!actionsList.hidden) {
+          setTimeout(() => {
+            document.addEventListener("click", function closer(event) {
+              if (!actionsMenu.contains(event.target)) actionsList.hidden = true;
+              document.removeEventListener("click", closer);
+            });
+          }, 0);
+        }
+      });
+      actionsList.addEventListener("click", (event) => {
+        const button = event.target.closest("button[data-action]");
+        if (!button) return;
+        actionsList.hidden = true;
+        if (button.dataset.action === "remove") removeSelected();
+        else if (button.dataset.action === "send") sendSelected();
+        else if (button.dataset.action === "set-status") setSelectedStatus(button.dataset.status);
+      });
+    }
+
+    updateSelectedSlotsCount();
+    if (Array.isArray(restoreSelectedIds) && restoreSelectedIds.length) {
+      const restore = new Set(restoreSelectedIds);
+      node.querySelectorAll("input[data-select-row]").forEach((checkbox) => {
+        if (restore.has(Number(checkbox.dataset.selectRow))) checkbox.checked = true;
+      });
+    }
+    updateSelectAll();
+    updateActionsMenu();
 
     const heartbeat = window.setInterval(() => {
       api(`/api/v1/admin/events/${eventId}/lineup/lock`, { method: "POST" }).catch(() => {
@@ -885,14 +938,120 @@
   }
 
   async function loadProfiles(node) {
-    const data = await api("/api/v1/admin/profiles/submissions?status=pending");
-    node.innerHTML = data.submissions.length
-      ? `<div class="admin-list">${data.submissions.map((item) => `
-          <article>
-            <h2><a href="/admin/profiles/submissions/${item.id}/">${escapeHtml(item.display_name)}</a></h2>
-            <p>${escapeHtml(item.email)} · ${escapeHtml(item.submitted_at)}</p>
-          </article>`).join("")}</div>`
-      : "<p>No profile submissions are awaiting moderation.</p>";
+    const [data, session] = await Promise.all([
+      api("/api/v1/admin/profiles/submissions?status=pending"),
+      api("/api/v1/admin/session"),
+    ]);
+    node.innerHTML = `${session.is_admin ? `
+      <section class="admin-profile-tools">
+        <button type="button" data-create-profile>Create performer profile</button>
+        <div data-profile-editor></div>
+      </section>` : ""}
+      <h2>Pending profile submissions</h2>
+      <div>${data.submissions.length
+        ? `<div class="admin-list">${data.submissions.map((item) => `
+            <article>
+              <h3><a href="/admin/profiles/submissions/${item.id}/">${escapeHtml(item.display_name)}</a></h3>
+              <p>${escapeHtml(item.email)} · ${escapeHtml(item.submitted_at)}</p>
+            </article>`).join("")}</div>`
+        : "<p>No profile submissions are awaiting moderation.</p>"}</div>`;
+    if (!session.is_admin) return;
+
+    const editor = node.querySelector("[data-profile-editor]");
+    const options = await api("/api/v1/admin/profiles/options");
+    const socialPlatforms = options.social_platforms || [];
+    const showEditor = (profile, events = []) => {
+      const selectedEvents = new Set(profile?.requested_event_ids || []);
+      const socialLinks = profile?.social_links || [];
+      editor.innerHTML = `
+        <form data-manual-profile-form>
+          <h2>${profile ? `Edit ${escapeHtml(profile.display_name)}` : "Create performer profile"}</h2>
+          <div class="admin-event-edit__row">
+            <label>Profile type <select name="profile_type">
+              <option value="person"${profile?.profile_type !== "group" ? " selected" : ""}>Artist</option>
+              <option value="group"${profile?.profile_type === "group" ? " selected" : ""}>Group</option>
+            </select></label>
+            <label>Display name <input name="display_name" required value="${escapeHtml(profile?.display_name)}"></label>
+          </div>
+          <div class="admin-event-edit__row">
+            <label>First name <input name="first_name" value="${escapeHtml(profile?.first_name)}"></label>
+            <label>Last name <input name="last_name" value="${escapeHtml(profile?.last_name)}"></label>
+          </div>
+          <div class="admin-event-edit__row">
+            <label>Email <input name="email" type="email" required value="${escapeHtml(profile?.email)}"></label>
+            <label>Phone <input name="contact_phone" required value="${escapeHtml(profile?.contact_phone)}"></label>
+          </div>
+          <label><input type="checkbox" name="is_email_public"${profile?.is_email_public ? " checked" : ""}> Show email publicly</label>
+          <label><input type="checkbox" name="is_name_public"${profile?.is_name_public ? " checked" : ""}> Show real name publicly</label>
+          <label>Artist bio <textarea name="artist_bio" rows="6">${escapeHtml(profile?.artist_bio)}</textarea></label>
+          <label>Image URL <input name="image_url" type="url" value="${escapeHtml(profile?.image_url)}"></label>
+          <label><input type="checkbox" name="show_tribuo_link"${profile?.show_tribuo_link ? " checked" : ""}> Show Tribuo link</label>
+          <fieldset><legend>Social links</legend><div data-manual-social-links></div><button type="button" data-add-social>Add social link</button></fieldset>
+          <fieldset><legend>Future Open Mic availability requests</legend>
+            ${events.length ? events.map((event) => `<label class="admin-choice"><input type="checkbox" name="requested_event_ids" value="${event.id}"${selectedEvents.has(event.id) ? " checked" : ""}> ${escapeHtml(event.event_date)} — ${escapeHtml(event.event_name)}</label>`).join("") : "<small>No future Open Mic events.</small>"}
+          </fieldset>
+          <button type="submit">Save profile</button><p role="status" data-manual-profile-status></p>
+        </form>`;
+      const socialNode = editor.querySelector("[data-manual-social-links]");
+      const addSocial = (link = {}) => {
+        const row = document.createElement("div");
+        row.className = "admin-social-row";
+        row.innerHTML = `<select name="social_platform_id"><option value="">Platform</option>${socialPlatforms.map((platform) => `<option value="${platform.id}"${String(platform.id) === String(link.social_platform_id) ? " selected" : ""}>${escapeHtml(platform.platform_name)}</option>`).join("")}</select><input name="profile_name" placeholder="Profile name" value="${escapeHtml(link.profile_name)}"><button type="button" data-remove-social>Remove</button>`;
+        row.querySelector("[data-remove-social]").addEventListener("click", () => row.remove());
+        socialNode.append(row);
+      };
+      socialLinks.forEach(addSocial);
+      if (!socialLinks.length) addSocial();
+      editor.querySelector("[data-add-social]").addEventListener("click", () => addSocial());
+      editor.querySelector("[data-manual-profile-form]").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = new FormData(event.currentTarget);
+        const social_links = [...socialNode.children].map((row) => ({
+          social_platform_id: Number(row.querySelector("[name=social_platform_id]").value),
+          profile_name: row.querySelector("[name=profile_name]").value,
+        })).filter((link) => link.social_platform_id && link.profile_name.trim());
+        const payload = {
+          profile_type: form.get("profile_type"), display_name: form.get("display_name"),
+          first_name: form.get("first_name"), last_name: form.get("last_name"), email: form.get("email"),
+          contact_phone: form.get("contact_phone"), is_email_public: form.has("is_email_public"),
+          is_name_public: form.has("is_name_public"), artist_bio: form.get("artist_bio"),
+          image_url: form.get("image_url"), show_tribuo_link: form.has("show_tribuo_link"),
+          social_links, requested_event_ids: form.getAll("requested_event_ids").map(Number),
+        };
+        const status = editor.querySelector("[data-manual-profile-status]");
+        status.textContent = "Saving…";
+        try {
+          await api(profile ? `/api/v1/admin/profiles/${profile.id}` : "/api/v1/admin/profiles", { method: profile ? "PUT" : "POST", body: JSON.stringify(payload) });
+          editor.innerHTML = "";
+          const profileSearch = node.querySelector("[data-manual-profile-search]");
+          const profileSuggestions = node.querySelector("[data-manual-profile-suggestions]");
+          if (profileSearch) profileSearch.value = "";
+          if (profileSuggestions) profileSuggestions.innerHTML = "";
+          window.showToast?.("Profile saved.", { kind: "success" });
+        } catch (error) { status.textContent = error.message; status.classList.add("is-error"); }
+      });
+    };
+    node.querySelector("[data-create-profile]").addEventListener("click", () => showEditor(null, options.events || []));
+    const search = document.createElement("div");
+    search.innerHTML = `<h2>Edit an existing artist profile</h2><label>Search performer <input type="search" data-manual-profile-search autocomplete="off"></label><div data-manual-profile-suggestions></div>`;
+    node.querySelector(".admin-profile-tools").prepend(search);
+    const searchInput = search.querySelector("[data-manual-profile-search]");
+    const suggestions = search.querySelector("[data-manual-profile-suggestions]");
+    let timer;
+    searchInput.addEventListener("input", () => {
+      clearTimeout(timer); const query = searchInput.value.trim(); suggestions.innerHTML = "";
+      if (query.length < 2) return;
+      timer = setTimeout(async () => {
+        const result = await api(`/api/v1/admin/profiles/search?q=${encodeURIComponent(query)}&artist_only=1`);
+        suggestions.innerHTML = result.profiles.map((item, index) => `<button type="button" data-profile-suggestion="${index}">${escapeHtml(item.display_name)}${item.email ? ` — ${escapeHtml(item.email)}` : ""}</button>`).join("");
+        suggestions.querySelectorAll("[data-profile-suggestion]").forEach((button) => button.addEventListener("click", async () => {
+          const item = result.profiles[Number(button.dataset.profileSuggestion)];
+          const profileData = await api(`/api/v1/admin/profiles/${item.profile_id}`);
+          showEditor({ ...profileData.profile, image_url: profileData.image_url }, profileData.events);
+          suggestions.innerHTML = ""; searchInput.value = item.display_name;
+        }));
+      }, 250);
+    });
   }
 
   async function loadSubmission(node) {

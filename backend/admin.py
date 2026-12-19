@@ -41,6 +41,23 @@ def api_data(data, status=200):
 
 def api_error(code, message, status=400):
     return jsonify({"error": {"code": code, "message": message}}), status
+def parse_admin_event_datetime(value, event_timezone):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("Start/end time could not be read; use the date/time picker or the YYYY-MM-DD HH:MM format.")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=event_timezone)
+    return parsed
+def validate_admin_event_times(starts_at, ends_at):
+    if not starts_at or not ends_at:
+        return
+    if ends_at <= starts_at:
+        raise ValueError("End time must be after the start time.")
+    if ends_at - starts_at > timedelta(days=1):
+        raise ValueError("End time must be within 24 hours of the start time.")
 
 
 def normalize_next_path(value, default="/admin/"):
@@ -822,13 +839,15 @@ def register_admin_api_routes(app):
         query = str(request.args.get("q") or "").strip()
         if len(query) < 2:
             return api_data({"profiles": []})
+        artist_only = request.args.get("artist_only") == "1"
         with connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
+                    f"""
                     SELECT id, display_name, email, contact_phone
                     FROM profiles
-                    WHERE display_name ILIKE %s OR email ILIKE %s
+                    WHERE (display_name ILIKE %s OR email ILIKE %s)
+                      {'AND EXISTS (SELECT 1 FROM profile_roles ar WHERE ar.profile_id = profiles.id AND ar.role = \'artist\')' if artist_only else ''}
                     ORDER BY display_name, id
                     LIMIT 10
                     """,
@@ -839,6 +858,79 @@ def register_admin_api_routes(app):
                     for item in cursor.fetchall()
                 ]
         return api_data({"profiles": profiles})
+
+    @app.get("/api/v1/admin/profiles/<int:profile_id>")
+    @require_staff(admin=True)
+    def get_admin_performer_profile(profile_id):
+        with connect() as connection:
+            with connection.cursor() as cursor:
+                profile = workflow.get_manual_performer_profile(cursor, profile_id)
+                if not profile:
+                    return api_error("not_found", "Artist profile not found.", 404)
+                cursor.execute(
+                    """
+                    SELECT id, event_name, event_date
+                    FROM events
+                    WHERE type_id = %s AND event_date > CURRENT_DATE
+                    ORDER BY event_date, id
+                    """,
+                    (workflow.OPEN_MIC_EVENT_TYPE_ID,),
+                )
+                events = [
+                    {"id": row[0], "event_name": row[1], "event_date": row[2].isoformat()}
+                    for row in cursor.fetchall()
+                ]
+        profile["additional_info"] = None
+        return api_data({"profile": workflow.serialize_profile(profile), "events": events, "image_url": profile["image_url"]})
+
+    @app.get("/api/v1/admin/profiles/options")
+    @require_staff(admin=True)
+    def get_admin_performer_profile_options():
+        with connect() as connection:
+            with connection.cursor() as cursor:
+                platforms = workflow.get_social_platforms(cursor)
+                cursor.execute(
+                    """
+                    SELECT id, event_name, event_date
+                    FROM events
+                    WHERE type_id = %s AND event_date > CURRENT_DATE
+                    ORDER BY event_date, id
+                    """,
+                    (workflow.OPEN_MIC_EVENT_TYPE_ID,),
+                )
+                events = [
+                    {"id": row[0], "event_name": row[1], "event_date": row[2].isoformat()}
+                    for row in cursor.fetchall()
+                ]
+        return api_data({"social_platforms": platforms, "events": events})
+
+    def save_admin_performer_profile(profile_id=None):
+        csrf_error = require_csrf()
+        if csrf_error:
+            return csrf_error
+        try:
+            payload = workflow.normalize_manual_profile_payload(request.get_json(silent=True) or {})
+            with connect() as connection:
+                with connection.cursor() as cursor:
+                    profile = workflow.save_manual_performer_profile(
+                        cursor,
+                        payload=payload,
+                        staff_profile_id=g.staff["profile_id"],
+                        profile_id=profile_id,
+                    )
+            return api_data({"profile": workflow.serialize_profile(profile)}, 201 if profile_id is None else 200)
+        except ValueError as exc:
+            return api_error("profile_save_failed", str(exc))
+
+    @app.post("/api/v1/admin/profiles")
+    @require_staff(admin=True)
+    def create_admin_performer_profile():
+        return save_admin_performer_profile()
+
+    @app.put("/api/v1/admin/profiles/<int:profile_id>")
+    @require_staff(admin=True)
+    def update_admin_performer_profile(profile_id):
+        return save_admin_performer_profile(profile_id)
 
     @app.post("/api/v1/admin/events/<int:event_id>/lineup/performers")
     @require_staff(admin=True)
@@ -921,11 +1013,36 @@ def register_admin_api_routes(app):
                     if found != set(profile_ids):
                         return api_error("invalid_performers", "One or more performers were not found.")
                 cursor.execute("DELETE FROM performances WHERE event_id = %s AND profile_id IS NOT NULL", (event_id,))
+                staff_profile_id = g.staff["profile_id"]
                 for sort_order, profile_id in enumerate(profile_ids):
                     cursor.execute(
                         """INSERT INTO performances (event_id, profile_id, performer_display_name, sort_order)
                            SELECT %s, id, display_name, %s FROM profiles WHERE id = %s""",
                         (event_id, sort_order, profile_id),
+                    )
+                    # Showcase lineups (type 2) are curated, so an act goes live on
+                    # the artist index as soon as they are added to the lineup,
+                    # without waiting for event-day stage-manager check-in.
+                    cursor.execute(
+                        """INSERT INTO profile_roles (profile_id, role)
+                           VALUES (%s, 'artist')
+                           ON CONFLICT (profile_id, role) DO NOTHING""",
+                        (profile_id,),
+                    )
+                    cursor.execute(
+                        """UPDATE profiles
+                           SET is_profile_approved = true,
+                               is_profile_index_visible = true,
+                               profile_visible_from = CASE
+                                 WHEN profile_visible_from IS NULL OR profile_visible_from > CURRENT_DATE
+                                   THEN CURRENT_DATE
+                                 ELSE profile_visible_from
+                               END,
+                               profile_expires_on = GREATEST(profile_expires_on, CURRENT_DATE),
+                               approved_at = COALESCE(approved_at, now()),
+                               approved_by_profile_id = COALESCE(approved_by_profile_id, %s)
+                           WHERE id = %s""",
+                        (staff_profile_id, profile_id),
                     )
         return api_data({"message": "Performers saved."})
 
@@ -968,22 +1085,18 @@ def register_admin_api_routes(app):
         try:
             from datetime import date
             date.fromisoformat(event_date)
-            from datetime import datetime
             from zoneinfo import ZoneInfo
             event_timezone = ZoneInfo(timezone_name)
-            if starts_at:
-                starts_at = datetime.fromisoformat(starts_at)
-                if starts_at.tzinfo is None:
-                    starts_at = starts_at.replace(tzinfo=event_timezone)
-            if ends_at:
-                ends_at = datetime.fromisoformat(ends_at)
-                if ends_at.tzinfo is None:
-                    ends_at = ends_at.replace(tzinfo=event_timezone)
+            starts_at = parse_admin_event_datetime(starts_at, event_timezone)
+            ends_at = parse_admin_event_datetime(ends_at, event_timezone)
+            validate_admin_event_times(starts_at, ends_at)
             type_id = int(payload.get("type_id"))
             performance_slots = int(performance_slots)
             if type_id not in (1, 2) or performance_slots <= 0:
                 raise ValueError
-        except (TypeError, ValueError):
+        except ValueError as value_error:
+            return api_error("invalid_event", str(value_error) or "Date, event type, and a positive number of performance slots are required.")
+        except (TypeError, KeyError):
             return api_error("invalid_event", "Date, event type, and a positive number of performance slots are required.")
         if not event_name:
             return api_error("invalid_event", "Event name is required.")
@@ -1036,22 +1149,18 @@ def register_admin_api_routes(app):
         try:
             from datetime import date
             date.fromisoformat(event_date)
-            from datetime import datetime
             from zoneinfo import ZoneInfo
             event_timezone = ZoneInfo(timezone_name)
-            if starts_at:
-                starts_at = datetime.fromisoformat(starts_at)
-                if starts_at.tzinfo is None:
-                    starts_at = starts_at.replace(tzinfo=event_timezone)
-            if ends_at:
-                ends_at = datetime.fromisoformat(ends_at)
-                if ends_at.tzinfo is None:
-                    ends_at = ends_at.replace(tzinfo=event_timezone)
+            starts_at = parse_admin_event_datetime(starts_at, event_timezone)
+            ends_at = parse_admin_event_datetime(ends_at, event_timezone)
+            validate_admin_event_times(starts_at, ends_at)
             type_id = int(payload.get("type_id"))
             performance_slots = int(performance_slots)
             if type_id not in (1, 2) or performance_slots <= 0:
                 raise ValueError
-        except (TypeError, ValueError):
+        except ValueError as value_error:
+            return api_error("invalid_event", str(value_error) or "Date, event type, and a positive number of performance slots are required.")
+        except (TypeError, KeyError):
             return api_error("invalid_event", "Date, event type, and a positive number of performance slots are required.")
         if not event_name:
             return api_error("invalid_event", "Event name is required.")

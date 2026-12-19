@@ -19,13 +19,20 @@ email actions, Keila integration, and scheduled workflow jobs live in
 - `backend/templates/admin/` contains the server-rendered staff shell.
 
 The admin lineup page is served at `/admin/events/<event_id>/lineup/` and is
-client-rendered by `assets/scripts/admin.js`. Its unified status control stages
-lineup changes until Save lineup is submitted. The save operation validates
-selected slots, records direct admin availability overrides, and keeps
-`event_performer_selections` separate from actual `performances` records.
-Action emails are sent through the per-request notification endpoints only
-after an administrator reviews or edits the message in the confirmation
-dialog.
+client-rendered by `assets/scripts/admin.js`. For Open Mic events, it shows
+performer contact and social links, request and play counts, status, and the
+last availability reminder. Administrators select one or more rows, then use
+Actions to set a status, send an email, or remove requests. Status changes save
+immediately through the lineup API, which validates selected slots and records
+direct admin availability overrides. Emails are separate actions, sent only
+after an administrator reviews or edits the message. The Add performer search
+can add an approved artist with a draft to the event's requests.
+`event_performer_selections` remains separate from actual `performances`.
+
+For curated showcase events (type 2), the same page edits an ordered performer
+list. Saving it writes `performances`, grants the artist role, and makes each
+listed profile approved and index-visible on the next Eleventy build. This
+publication does not wait for stage-manager check-in.
 
 Reusable site read behavior remains under `lib/`; Eleventy adapters remain
 thin under `src/_data/`.
@@ -97,6 +104,11 @@ workflow tokens.
 
 Apply `db/migrations/2026-08-12-profile-qr-tracking.sql` before deploying QR
 tracking, then schedule `python -m backend.jobs.purge_profile_qr_events` daily.
+
+Apply `db/migrations/2026-11-20-profiles-add-suburb.sql` before deploying the
+suburb-enabled registration form and backend. It adds `suburb` and
+`is_location_public` to `profiles` and `profile_submission_drafts`; location
+visibility defaults to false.
 
 Install:
 

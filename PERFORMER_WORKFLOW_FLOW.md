@@ -20,8 +20,8 @@ sequenceDiagram
     Artist->>Site: Open link
     Site->>API: GET submissions/context (Bearer token)
     API-->>Site: Prefill, platforms, eligible events
-    Site->>API: POST submissions (Bearer token)
-    API->>DB: Store draft, social links, requested dates
+    Site->>API: POST submissions (Bearer token, optional suburb and visibility)
+    API->>DB: Store draft, social links, requested dates, location preference
     API->>DB: Consume access token
     API-->>Staff: Email staff-login review link
     Staff->>Staff: Review and approve/deny
@@ -36,6 +36,10 @@ sequenceDiagram
     API-->>Artist: Unsubscribe alumni contact and email deletion confirmation
     API-->>Staff: Email deleted profile details and manual rebuild reminder
 ```
+
+The optional suburb is private by default. Approval copies `suburb` and
+`is_location_public` from the draft to the profile; the artist page shows the
+suburb only when both a value and public consent are present.
 
 ## Availability and Lineup Selection
 
@@ -54,34 +58,48 @@ sequenceDiagram
     Job-->>Admin: Email one-time staff-login link
     Admin->>API: Acquire lineup lock
     API->>DB: Store lineup_selection_locks lease
-    Admin->>API: GET event lineup with request times and queue positions
-    Admin->>Admin: Set requested, confirmed, selected, standby, or reserve
-    Admin->>Admin: Edit and confirm each action email in a dialog
-    Admin->>API: PUT complete lineup statuses
-    API->>DB: Mark non-requested statuses availability-confirmed
+    Admin->>API: GET event lineup with status and request/play counts
+    opt Add an existing approved artist
+        Admin->>API: POST lineup/performers
+        API->>DB: Add or restore requested_dates row
+    end
+    Admin->>Admin: Select rows and choose a status in Actions
+    Admin->>API: PUT complete lineup statuses (notify false)
     API->>DB: Save or remove event_performer_selections
-    API-->>Artist: Selected/standby/reserve notifications
+    Admin->>Admin: Select rows with the same status; review email text
+    Admin->>API: POST reminder or lineup-status notification per request
+    API-->>Artist: Email the reviewed message
     Admin->>API: Release lineup lock
 ```
 
-`event_performer_selections` is the planned lineup source of truth.
-`performances` records who actually played.
+`event_performer_selections` is the planned Open Mic lineup source of truth.
+`performances` records checked-in Open Mic performers and ordered type 2
+showcase lists.
 
-The admin lineup page presents a unified status for each request. `requested`
-means that no lineup-selection row exists; `availability_confirmed` means the
-performer is confirmed but not assigned to the lineup; `selected`, `standby`,
-and `reserve` are stored in `event_performer_selections`. Selecting any of the
-last three statuses also records `requested_dates.status` as
-`availability_confirmed`, allowing an administrator's direct conversation with
-the performer to override the emailed availability check.
+The Open Mic lineup table presents a unified status for each request, along
+with contact and social links, request/play counts, and the most recent
+availability reminder. `requested` means that no lineup-selection row exists;
+`availability_confirmed` means the performer is confirmed but not assigned.
+`selected`, `standby`, `reserve`, `cancelled`, and `declined` are saved in
+`event_performer_selections`. Administrators select rows and use Actions to
+change status or remove requests. Each status action sends the complete status
+map to the API and saves immediately. Assigned statuses also record
+`requested_dates.status` as `availability_confirmed`, allowing a direct
+admin confirmation to override the emailed availability check.
 
-The Action column sends the email associated with the staged status only after
-the administrator reviews or edits the message. A requested row sends or
-resends the availability confirmation, selected sends the performance
-confirmation, standby includes the oldest-first request queue number, and
-reserve explains the recent-performance cooldown. Availability-confirmed has
-no action. Default messages begin with `Hi <first name>`, falling back to the
-display name.
+Sending email is a separate Actions choice for selected rows with the same
+eligible status. The administrator reviews or edits one message before it is
+sent through per-request endpoints. A requested row sends or resends the
+availability confirmation, selected sends the performance confirmation,
+standby includes the oldest-first request queue number, and reserve explains
+the recent-performance cooldown. Availability-confirmed, cancelled, and
+declined rows have no email action. Default messages begin with
+`Hi <first name>`, falling back to the display name.
+
+For curated showcase events (type 2), the page saves an ordered performer list
+directly to `performances`. Each listed profile receives the artist role,
+approval, and index visibility on the next Eleventy build without an event-day
+check-in. The artist index still applies its performance-year rules.
 
 If a selected performer cancels, moderators receive a staff-login link to
 `/admin/events/<event_id>/standby/`. A promotion is recorded through
